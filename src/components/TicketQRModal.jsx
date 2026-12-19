@@ -1,45 +1,82 @@
 import { QRCodeSVG } from "qrcode.react";
 import { Copy, Check, X } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 export default function TicketQRModal({ ticket, onClose, dark }) {
   const [copied, setCopied] = useState(false);
+  const [copyErr, setCopyErr] = useState(false);
+  const timerRef = useRef(null);
+
+  useEffect(() => {
+    if (!ticket) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, [ticket, onClose]);
+
   if (!ticket) return null;
 
   const trackUrl = `${window.location.origin}/t/${ticket.id}?k=${ticket.secret_token}`;
 
-  const copyLink = () => {
-    navigator.clipboard.writeText(trackUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+  const copyLink = async () => {
+    try {
+      await navigator.clipboard.writeText(trackUrl);
+      setCopyErr(false);
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1800);
+    } catch {
+      setCopyErr(true);
+    }
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Ticket QR Pass for ${ticket.id}`}
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+    >
       <div
+        onClick={(e) => e.stopPropagation()}
         className={`w-full max-w-sm rounded-2xl p-6 shadow-2xl border ${dark ? "bg-[#161920] border-white/10 text-white" : "bg-white border-slate-200 text-slate-900"}`}
       >
         <div className="flex items-center justify-between mb-4">
           <div>
-            <p className="text-xs font-mono text-indigo-400">{ticket.id}</p>
+            <p className="text-xs font-mono text-indigo-500">{ticket.id}</p>
             <h3 className="text-base font-semibold">Ticket QR Pass</h3>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Close QR modal"
             className="p-1.5 rounded-lg opacity-60 hover:opacity-100"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex flex-col items-center rounded-xl bg-white p-5 mb-4">
+        <div className="flex flex-col items-center rounded-xl bg-white p-5 mb-4 border border-slate-100">
           <QRCodeSVG value={trackUrl} size={184} level="M" />
           <p className="mt-3 text-xs font-medium text-slate-600">
             Scan to track live or send a treat
           </p>
         </div>
 
+        {copyErr && (
+          <p className="text-xs text-rose-400 mb-2 text-center">
+            Clipboard access blocked. Copy from address bar after opening link.
+          </p>
+        )}
+
         <button
+          type="button"
           onClick={copyLink}
           className="w-full flex items-center justify-center gap-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 py-2.5 text-sm font-medium text-white transition"
         >

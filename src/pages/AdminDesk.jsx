@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Lock,
   LogOut,
@@ -14,60 +14,151 @@ import TicketQRModal from "../components/TicketQRModal";
 
 export default function AdminDesk({ dark }) {
   const [session, setSession] = useState(null);
+  const [authLoading, setAuthLoading] = useState(true);
   const [creds, setCreds] = useState({ email: "", password: "" });
   const [authErr, setAuthErr] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
+
   const [tab, setTab] = useState("desk"); // 'desk' | 'jar' | 'insights'
   const [tickets, setTickets] = useState([]);
+  const [loading, setLoading] = useState(false);
+  const [actionErr, setActionErr] = useState("");
+  const [busyId, setBusyId] = useState("");
   const [filter, setFilter] = useState("all");
   const [qrTicket, setQrTicket] = useState(null);
 
   useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) =>
-      setSession(s),
-    );
-    return () => listener.subscription.unsubscribe();
+    let active = true;
+    supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      setSession(data.session);
+      setAuthLoading(false);
+    });
+    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) => {
+      setSession(s);
+      setAuthLoading(false);
+    });
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
   }, []);
 
-  const fetchAll = async () => {
-    const { data } = await supabase
+  const loadAll = useCallback(async () => {
+    const { data, error } = await supabase
       .from("tickets")
       .select("*")
       .order("created_at", { ascending: false });
-    setTickets(data || []);
-  };
+    return { data, error };
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    const { data, error } = await loadAll();
+    if (error) {
+      setActionErr(error.message);
+    } else {
+      setActionErr("");
+      setTickets(data || []);
+    }
+    setLoading(false);
+  }, [loadAll]);
 
   useEffect(() => {
-    if (session) fetchAll();
-  }, [session]);
+    if (!session) return undefined;
+    let active = true;
+
+    loadAll().then(({ data, error }) => {
+      if (!active) return;
+      if (error) {
+        setActionErr(error.message);
+      } else {
+        setActionErr("");
+        setTickets(data || []);
+      }
+      setLoading(false);
+    });
+
+    const channel = supabase
+      .channel("admin-tickets")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "tickets" },
+        () => {
+          if (active) refreshAll();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, [session, loadAll, refreshAll]);
 
   const login = async (e) => {
     e.preventDefault();
+    if (loggingIn) return;
+    setLoggingIn(true);
+    setAuthErr("");
     const { error } = await supabase.auth.signInWithPassword(creds);
     if (error) setAuthErr(error.message);
+    setLoggingIn(false);
   };
 
   const updateStatus = async (ticket, status) => {
+    if (busyId) return;
+    setBusyId(ticket.id);
+    setActionErr("");
     const patch = {
       status,
       ...(status === "solved" ? { solved_at: new Date().toISOString() } : {}),
     };
-    await supabase.from("tickets").update(patch).eq("id", ticket.id);
-    await supabase
+    const { error } = await supabase
+      .from("tickets")
+      .update(patch)
+      .eq("id", ticket.id);
+
+    if (error) {
+      setActionErr(error.message);
+      setBusyId("");
+      return;
+    }
+
+    const { error: logErr } = await supabase
       .from("ticket_logs")
       .insert({ ticket_id: ticket.id, event: status, actor: "admin" });
-    fetchAll();
+    if (logErr) {
+      console.error("Failed to write ticket_logs:", logErr.message);
+    }
+
+    setBusyId("");
+    refreshAll();
   };
 
   const redeemTreat = async (ticket) => {
-    await supabase
+    if (busyId) return;
+    setBusyId(ticket.id);
+    setActionErr("");
+    const { error } = await supabase
       .from("tickets")
       .update({ treat_redeemed: true })
       .eq("id", ticket.id);
-    await supabase
+
+    if (error) {
+      setActionErr(error.message);
+      setBusyId("");
+      return;
+    }
+
+    const { error: logErr } = await supabase
       .from("ticket_logs")
       .insert({ ticket_id: ticket.id, event: "redeemed", actor: "admin" });
-    fetchAll();
+    if (logErr) {
+      console.error("Failed to write ticket_logs:", logErr.message);
+    }
+
+    setBusyId("");
+    refreshAll();
   };
 
   const card = dark
@@ -76,6 +167,17 @@ export default function AdminDesk({ dark }) {
   const input = dark
     ? "bg-black/30 border-white/10 text-white"
     : "bg-slate-50 border-slate-200 text-slate-900";
+  const subtleBtn = dark
+    ? "bg-white/5 opacity-60 hover:opacity-100"
+    : "bg-slate-100 text-slate-700 hover:bg-slate-200";
+
+  if (authLoading) {
+    return (
+      <div className="mx-auto max-w-sm px-4 py-20 text-center text-sm opacity-50">
+        Checking session...
+      </div>
+    );
+  }
 
   if (!session) {
     return (
@@ -84,11 +186,11 @@ export default function AdminDesk({ dark }) {
           onSubmit={login}
           className={`rounded-2xl border p-6 space-y-4 ${card}`}
         >
-          <div className="flex items-center gap-2 text-indigo-400">
+          <div className="flex items-center gap-2 text-indigo-500">
             <Lock className="h-5 w-5" />
             <h2 className="font-semibold">Fixer Admin Login</h2>
           </div>
-          {authErr && <p className="text-xs text-rose-400">{authErr}</p>}
+          {authErr && <p className="text-xs text-rose-500">{authErr}</p>}
           <input
             type="email"
             required
@@ -105,8 +207,12 @@ export default function AdminDesk({ dark }) {
             onChange={(e) => setCreds({ ...creds, password: e.target.value })}
             className={`w-full rounded-xl border px-3 py-2 text-sm outline-none ${input}`}
           />
-          <button className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 py-2.5 text-sm font-medium text-white">
-            Unlock Desk
+          <button
+            type="submit"
+            disabled={loggingIn}
+            className="w-full rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 py-2.5 text-sm font-medium text-white"
+          >
+            {loggingIn ? "Unlocking..." : "Unlock Desk"}
           </button>
         </form>
       </div>
@@ -114,7 +220,12 @@ export default function AdminDesk({ dark }) {
   }
 
   const visible =
-    filter === "all" ? tickets : tickets.filter((t) => t.status === filter);
+    filter === "all"
+      ? tickets
+      : filter === "solved"
+        ? tickets.filter((t) => t.status === "solved" || t.status === "treated")
+        : tickets.filter((t) => t.status === filter);
+
   const treats = tickets.filter(
     (t) => t.treat_choice && t.treat_choice !== "skipped",
   );
@@ -122,10 +233,13 @@ export default function AdminDesk({ dark }) {
   return (
     <div className="mx-auto max-w-4xl px-4 py-8">
       <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
-        <div className="flex gap-1 rounded-xl bg-black/20 p-1 border border-white/10">
+        <div
+          className={`flex gap-1 rounded-xl p-1 border ${dark ? "bg-black/20 border-white/10" : "bg-slate-100 border-slate-200"}`}
+        >
           {["desk", "jar", "insights"].map((t) => (
             <button
               key={t}
+              type="button"
               onClick={() => setTab(t)}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-medium capitalize transition ${tab === t ? "bg-indigo-600 text-white" : "opacity-65 hover:opacity-100"}`}
             >
@@ -136,12 +250,19 @@ export default function AdminDesk({ dark }) {
           ))}
         </div>
         <button
+          type="button"
           onClick={() => supabase.auth.signOut()}
           className="inline-flex items-center gap-1.5 text-xs opacity-60 hover:opacity-100"
         >
           <LogOut className="h-3.5 w-3.5" /> Sign Out
         </button>
       </div>
+
+      {actionErr && (
+        <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-500">
+          {actionErr}
+        </div>
+      )}
 
       {tab === "desk" && (
         <>
@@ -168,6 +289,7 @@ export default function AdminDesk({ dark }) {
             ].map((p) => (
               <button
                 key={p.k}
+                type="button"
                 onClick={() => setFilter(p.k)}
                 className={`rounded-2xl border p-3.5 text-left transition ${filter === p.k ? "border-indigo-500 bg-indigo-500/10" : card}`}
               >
@@ -177,140 +299,190 @@ export default function AdminDesk({ dark }) {
             ))}
           </div>
 
-          <div className="space-y-2.5">
-            {visible.map((t) => (
-              <div
-                key={t.id}
-                className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${card}`}
-              >
-                <div>
-                  <div className="flex items-center gap-2 text-xs mb-1">
-                    <span className="font-mono text-indigo-400">{t.id}</span>
-                    <span className="opacity-60">
-                      {t.requester_name} · {t.category} ·{" "}
-                      {timeAgo(t.created_at)}
-                    </span>
+          {loading ? (
+            <p className="text-sm opacity-50 text-center py-12">
+              Loading tickets...
+            </p>
+          ) : visible.length === 0 ? (
+            <div className={`rounded-2xl border p-10 text-center ${card}`}>
+              <p className="text-sm opacity-60">
+                No tickets match this filter.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {visible.map((t) => (
+                <div
+                  key={t.id}
+                  className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${card}`}
+                >
+                  <div>
+                    <div className="flex items-center gap-2 text-xs mb-1">
+                      <span className="font-mono text-indigo-500">{t.id}</span>
+                      <span className="opacity-60">
+                        {t.requester_name} · {t.category} ·{" "}
+                        {timeAgo(t.created_at)}
+                      </span>
+                    </div>
+                    <p className="text-sm font-medium">{t.title}</p>
+                    {t.description && (
+                      <p className="text-xs opacity-60 mt-0.5">
+                        {t.description}
+                      </p>
+                    )}
                   </div>
-                  <p className="text-sm font-medium">{t.title}</p>
-                  {t.description && (
-                    <p className="text-xs opacity-60 mt-0.5">{t.description}</p>
-                  )}
-                </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  <StatusPill status={t.status} />
-                  {t.status === "open" && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <StatusPill status={t.status} dark={dark} />
+                    {t.status === "open" && (
+                      <button
+                        type="button"
+                        disabled={busyId === t.id}
+                        onClick={() => updateStatus(t, "in_progress")}
+                        aria-label={`Start ticket ${t.id}`}
+                        className="p-2 rounded-lg bg-indigo-600/20 text-indigo-500 hover:bg-indigo-600/30 disabled:opacity-40"
+                        title="Start"
+                      >
+                        <Play className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {(t.status === "open" || t.status === "in_progress") && (
+                      <button
+                        type="button"
+                        disabled={busyId === t.id}
+                        onClick={() => updateStatus(t, "solved")}
+                        aria-label={`Mark ticket ${t.id} solved`}
+                        className="p-2 rounded-lg bg-emerald-600/20 text-emerald-500 hover:bg-emerald-600/30 disabled:opacity-40"
+                        title="Mark Solved"
+                      >
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {t.status === "solved" && (
+                      <button
+                        type="button"
+                        disabled={busyId === t.id}
+                        onClick={() => updateStatus(t, "open")}
+                        aria-label={`Reopen ticket ${t.id}`}
+                        className={`p-2 rounded-lg disabled:opacity-40 ${subtleBtn}`}
+                        title="Reopen"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                     <button
-                      onClick={() => updateStatus(t, "in_progress")}
-                      className="p-2 rounded-lg bg-indigo-600/20 text-indigo-400 hover:bg-indigo-600/30"
-                      title="Start"
+                      type="button"
+                      onClick={() => setQrTicket(t)}
+                      aria-label={`Open handoff QR for ${t.id}`}
+                      className={`p-2 rounded-lg ${subtleBtn}`}
+                      title="Handoff QR"
                     >
-                      <Play className="h-3.5 w-3.5" />
+                      <QrCode className="h-3.5 w-3.5" />
                     </button>
-                  )}
-                  {(t.status === "open" || t.status === "in_progress") && (
-                    <button
-                      onClick={() => updateStatus(t, "solved")}
-                      className="p-2 rounded-lg bg-emerald-600/20 text-emerald-400 hover:bg-emerald-600/30"
-                      title="Mark Solved"
-                    >
-                      <CheckCircle2 className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  {t.status === "solved" && (
-                    <button
-                      onClick={() => updateStatus(t, "open")}
-                      className="p-2 rounded-lg bg-white/5 opacity-60 hover:opacity-100"
-                      title="Reopen"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                    </button>
-                  )}
-                  <button
-                    onClick={() => setQrTicket(t)}
-                    className="p-2 rounded-lg bg-white/5 opacity-60 hover:opacity-100"
-                    title="Handoff QR"
-                  >
-                    <QrCode className="h-3.5 w-3.5" />
-                  </button>
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </>
       )}
 
       {tab === "jar" && (
-        <div className="grid sm:grid-cols-2 gap-3">
-          {treats.map((t) => {
-            const info = TREATS.find((x) => x.id === t.treat_choice);
-            return (
-              <div
-                key={t.id}
-                className={`rounded-2xl border p-4 flex items-center justify-between ${card}`}
-              >
-                <div className="flex items-center gap-3">
-                  <span className="text-3xl">{info?.emoji || "🎁"}</span>
-                  <div>
-                    <p className="text-sm font-medium">
-                      {info?.label}{" "}
-                      <span className="text-xs opacity-50">
-                        from {t.requester_name}
-                      </span>
-                    </p>
-                    <p className="text-xs opacity-60">
-                      {t.rating}★{" "}
-                      {t.thank_you_note ? `· "${t.thank_you_note}"` : ""}
-                    </p>
-                  </div>
-                </div>
-                {t.treat_redeemed ? (
-                  <span className="animate-stamp text-[10px] font-bold tracking-wider uppercase text-emerald-400 border border-emerald-400/50 px-2 py-0.5 rounded">
-                    Redeemed
-                  </span>
-                ) : (
-                  <button
-                    onClick={() => redeemTreat(t)}
-                    className="rounded-lg bg-amber-500/20 text-amber-300 hover:bg-amber-500/30 px-2.5 py-1.5 text-xs font-medium"
+        <>
+          {treats.length === 0 ? (
+            <div className={`rounded-2xl border p-10 text-center ${card}`}>
+              <p className="text-sm opacity-60">
+                No treats in the jar yet. Solved tickets with treats will appear
+                here.
+              </p>
+            </div>
+          ) : (
+            <div className="grid sm:grid-cols-2 gap-3">
+              {treats.map((t) => {
+                const info = TREATS.find((x) => x.id === t.treat_choice);
+                return (
+                  <div
+                    key={t.id}
+                    className={`rounded-2xl border p-4 flex items-center justify-between ${card}`}
                   >
-                    Redeem
-                  </button>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                    <div className="flex items-center gap-3">
+                      <span className="text-3xl">{info?.emoji || "🎁"}</span>
+                      <div>
+                        <p className="text-sm font-medium">
+                          {info?.label}{" "}
+                          <span className="text-xs opacity-50">
+                            from {t.requester_name}
+                          </span>
+                        </p>
+                        <p className="text-xs opacity-60">
+                          {t.rating}★{" "}
+                          {t.thank_you_note ? `· "${t.thank_you_note}"` : ""}
+                        </p>
+                      </div>
+                    </div>
+                    {t.treat_redeemed ? (
+                      <span className="animate-stamp text-[10px] font-bold tracking-wider uppercase text-emerald-500 border border-emerald-500/50 px-2 py-0.5 rounded">
+                        Redeemed
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={busyId === t.id}
+                        onClick={() => redeemTreat(t)}
+                        className={`rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-40 ${
+                          dark
+                            ? "bg-amber-500/20 text-amber-300 hover:bg-amber-500/30"
+                            : "bg-amber-100 text-amber-800 hover:bg-amber-200"
+                        }`}
+                      >
+                        Redeem
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </>
       )}
 
       {tab === "insights" && (
         <div className={`rounded-2xl border p-6 ${card}`}>
           <h3 className="text-sm font-semibold mb-4">Tickets by Category</h3>
-          <div className="space-y-3">
-            {Object.entries(
-              tickets.reduce(
-                (acc, t) => ({
-                  ...acc,
-                  [t.category]: (acc[t.category] || 0) + 1,
-                }),
-                {},
-              ),
-            ).map(([cat, count]) => (
-              <div key={cat}>
-                <div className="flex justify-between text-xs mb-1">
-                  <span>{cat}</span>
-                  <span className="font-mono">{count}</span>
-                </div>
-                <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+          {tickets.length === 0 ? (
+            <p className="text-sm opacity-60">
+              No ticket data yet to summarize.
+            </p>
+          ) : (
+            <div className="space-y-3">
+              {Object.entries(
+                tickets.reduce(
+                  (acc, t) => ({
+                    ...acc,
+                    [t.category]: (acc[t.category] || 0) + 1,
+                  }),
+                  {},
+                ),
+              ).map(([cat, count]) => (
+                <div key={cat}>
+                  <div className="flex justify-between text-xs mb-1">
+                    <span>{cat}</span>
+                    <span className="font-mono">{count}</span>
+                  </div>
                   <div
-                    className="h-full bg-indigo-500 rounded-full"
-                    style={{
-                      width: `${(count / Math.max(tickets.length, 1)) * 100}%`,
-                    }}
-                  />
+                    className={`h-2 rounded-full overflow-hidden ${dark ? "bg-white/10" : "bg-slate-200"}`}
+                  >
+                    <div
+                      className="h-full bg-indigo-500 rounded-full"
+                      style={{
+                        width: `${(count / Math.max(tickets.length, 1)) * 100}%`,
+                      }}
+                    />
+                  </div>
                 </div>
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

@@ -54,7 +54,7 @@ fix-and-treat/
    Create a `.env` file in the project root:
 
    ```env
-   VITE_SUPABASE_URL=[https://your-project-id.supabase.co](https://your-project-id.supabase.co)
+   VITE_SUPABASE_URL=https://your-project-id.supabase.co
    VITE_SUPABASE_ANON_KEY=your-anon-public-key
    ```
 

@@ -1,17 +1,36 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Sun, Moon, Shield } from "lucide-react";
 import RequesterPortal from "./pages/RequesterPortal";
 import AdminDesk from "./pages/AdminDesk";
 
+const THEME_KEY = "fix_and_treat_theme";
+
+function getInitialDark() {
+  try {
+    const saved = localStorage.getItem(THEME_KEY);
+    return saved === null ? true : saved === "dark";
+  } catch {
+    return true;
+  }
+}
+
 export default function App() {
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState(getInitialDark);
   const path = window.location.pathname;
   const params = new URLSearchParams(window.location.search);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_KEY, dark ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
+  }, [dark]);
 
   const isAdmin = path.startsWith("/admin");
   const qrMatch = path.match(/^\/t\/([^/]+)$/);
   const qrTrack = qrMatch
-    ? { id: qrMatch[1], token: params.get("k") || "" }
+    ? { id: decodeURIComponent(qrMatch[1]), token: params.get("k") || "" }
     : null;
 
   return (
@@ -37,7 +56,9 @@ export default function App() {
               <Shield className="h-3.5 w-3.5" /> {isAdmin ? "Portal" : "Admin"}
             </a>
             <button
-              onClick={() => setDark(!dark)}
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
               className="p-2 rounded-lg opacity-70 hover:opacity-100"
             >
               {dark ? (

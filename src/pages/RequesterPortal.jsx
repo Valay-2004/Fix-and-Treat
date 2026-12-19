@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Plus, QrCode, Gift, ArrowLeft } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import {
@@ -13,10 +13,12 @@ import TicketQRModal from "../components/TicketQRModal";
 import RateTreatModal from "../components/RateTreatModal";
 
 export default function RequesterPortal({ dark, qrTrack }) {
-  const deviceId = getDeviceId();
+  const [deviceId] = useState(() => getDeviceId());
   const [tickets, setTickets] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [fetchError, setFetchError] = useState("");
   const [showForm, setShowForm] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [qrTicket, setQrTicket] = useState(null);
   const [rateTicket, setRateTicket] = useState(null);
   const [form, setForm] = useState({
@@ -28,34 +30,80 @@ export default function RequesterPortal({ dark, qrTrack }) {
   });
   const [error, setError] = useState("");
 
-  const fetchTickets = async () => {
-    setLoading(true);
+  const qrId = qrTrack?.id || "";
+  const qrToken = qrTrack?.token || "";
+
+  const loadTickets = useCallback(async () => {
     let query = supabase
       .from("tickets")
       .select("*")
       .order("created_at", { ascending: false });
-    if (qrTrack) {
-      query = query.eq("id", qrTrack.id).eq("secret_token", qrTrack.token);
+
+    if (qrId) {
+      query = query.eq("id", qrId).eq("secret_token", qrToken);
     } else {
       query = query.eq("device_id", deviceId);
     }
-    const { data } = await query;
-    setTickets(data || []);
+
+    const { data, error: err } = await query;
+    return { data, err };
+  }, [deviceId, qrId, qrToken]);
+
+  const refreshTickets = useCallback(async () => {
+    const { data, err } = await loadTickets();
+    if (err) {
+      setFetchError(err.message);
+    } else {
+      setFetchError("");
+      setTickets(data || []);
+    }
     setLoading(false);
-  };
+  }, [loadTickets]);
 
   useEffect(() => {
-    fetchTickets();
-  }, [qrTrack?.id]);
+    let active = true;
+
+    loadTickets().then(({ data, err }) => {
+      if (!active) return;
+      if (err) {
+        setFetchError(err.message);
+      } else {
+        setFetchError("");
+        setTickets(data || []);
+      }
+      setLoading(false);
+    });
+
+    const channel = supabase
+      .channel(`requester-tickets-${qrId || deviceId}`)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "tickets" },
+        () => {
+          if (active) refreshTickets();
+        },
+      )
+      .subscribe();
+
+    return () => {
+      active = false;
+      supabase.removeChannel(channel);
+    };
+  }, [deviceId, qrId, loadTickets, refreshTickets]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
-    if (form.website) return; // honeypot
+    if (form.website || submitting) return; // honeypot + double-submit guard
+
     const activeCount = tickets.filter(
       (t) => t.status === "open" || t.status === "in_progress",
     ).length;
-    if (activeCount >= 3)
+    if (activeCount >= 3) {
       return setError("Max 3 active tickets allowed at a time.");
+    }
+
+    setSubmitting(true);
+    setError("");
 
     const newTicket = {
       id: generateTicketId(),
@@ -68,16 +116,26 @@ export default function RequesterPortal({ dark, qrTrack }) {
       status: "open",
     };
 
-    const { error: err } = await supabase.from("tickets").insert(newTicket);
-    if (err) return setError(err.message);
+    const { data: inserted, error: err } = await supabase
+      .from("tickets")
+      .insert(newTicket)
+      .select()
+      .single();
 
-    await supabase
-      .from("ticket_logs")
-      .insert({
-        ticket_id: newTicket.id,
-        event: "created",
-        actor: "requester",
-      });
+    if (err) {
+      setSubmitting(false);
+      return setError(err.message);
+    }
+
+    const { error: logErr } = await supabase.from("ticket_logs").insert({
+      ticket_id: newTicket.id,
+      event: "created",
+      actor: "requester",
+    });
+    if (logErr) {
+      console.error("Failed to write ticket_logs:", logErr.message);
+    }
+
     setForm({
       name: "",
       category: CATEGORIES[0],
@@ -86,24 +144,34 @@ export default function RequesterPortal({ dark, qrTrack }) {
       website: "",
     });
     setShowForm(false);
-    setError("");
-    setQrTicket(newTicket);
-    fetchTickets();
+    setSubmitting(false);
+    setQrTicket(inserted || newTicket);
+    refreshTickets();
   };
 
   const handleRateSubmit = async (ticket, payload) => {
     const nextStatus =
       payload.treat_choice === "skipped" ? "solved" : "treated";
-    await supabase
+
+    const { error: updateErr } = await supabase
       .from("tickets")
       .update({ ...payload, status: nextStatus })
       .eq("id", ticket.id);
-    await supabase.from("ticket_logs").insert({
+
+    if (updateErr) {
+      throw new Error(updateErr.message);
+    }
+
+    const { error: logErr } = await supabase.from("ticket_logs").insert({
       ticket_id: ticket.id,
       event: payload.treat_choice === "skipped" ? "treat_skipped" : "treated",
       actor: "requester",
     });
-    fetchTickets();
+    if (logErr) {
+      console.error("Failed to write ticket_logs:", logErr.message);
+    }
+
+    refreshTickets();
   };
 
   const card = dark
@@ -120,7 +188,7 @@ export default function RequesterPortal({ dark, qrTrack }) {
           {qrTrack && (
             <a
               href="/"
-              className="inline-flex items-center gap-1 text-xs text-indigo-400 mb-1 hover:underline"
+              className="inline-flex items-center gap-1 text-xs text-indigo-500 mb-1 hover:underline"
             >
               <ArrowLeft className="h-3.5 w-3.5" /> My Tickets
             </a>
@@ -134,13 +202,20 @@ export default function RequesterPortal({ dark, qrTrack }) {
         </div>
         {!qrTrack && (
           <button
-            onClick={() => setShowForm(!showForm)}
+            type="button"
+            onClick={() => setShowForm((s) => !s)}
             className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="h-4 w-4" /> New Ticket
           </button>
         )}
       </div>
+
+      {fetchError && (
+        <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-400">
+          {fetchError}
+        </div>
+      )}
 
       {showForm && (
         <form
@@ -149,6 +224,9 @@ export default function RequesterPortal({ dark, qrTrack }) {
         >
           {error && <p className="text-xs text-rose-400">{error}</p>}
           <input
+            tabIndex={-1}
+            autoComplete="off"
+            aria-hidden="true"
             className="hidden"
             value={form.website}
             onChange={(e) => setForm({ ...form, website: e.target.value })}
@@ -197,9 +275,10 @@ export default function RequesterPortal({ dark, qrTrack }) {
             </button>
             <button
               type="submit"
-              className="rounded-xl bg-indigo-600 hover:bg-indigo-500 px-4 py-2 text-sm font-medium text-white"
+              disabled={submitting}
+              className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-sm font-medium text-white"
             >
-              Submit Ticket
+              {submitting ? "Submitting..." : "Submit Ticket"}
             </button>
           </div>
         </form>
@@ -227,23 +306,26 @@ export default function RequesterPortal({ dark, qrTrack }) {
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="flex items-center gap-2 mb-1">
-                    <span className="font-mono text-xs text-indigo-400">
+                    <span className="font-mono text-xs text-indigo-500">
                       {t.id}
                     </span>
-                    <span className="text-xs opacity-40">
+                    <span className="text-xs opacity-50">
                       · {t.category} · {timeAgo(t.created_at)}
                     </span>
                   </div>
                   <h3 className="font-medium text-sm">{t.title}</h3>
                   {t.description && (
-                    <p className="text-xs opacity-60 mt-1">{t.description}</p>
+                    <p className="text-xs opacity-65 mt-1">{t.description}</p>
                   )}
                 </div>
-                <StatusPill status={t.status} />
+                <StatusPill status={t.status} dark={dark} />
               </div>
 
-              <div className="flex items-center justify-between mt-4 pt-3 border-t border-white/5">
+              <div
+                className={`flex items-center justify-between mt-4 pt-3 border-t ${dark ? "border-white/5" : "border-slate-100"}`}
+              >
                 <button
+                  type="button"
                   onClick={() => setQrTicket(t)}
                   className="inline-flex items-center gap-1.5 text-xs opacity-70 hover:opacity-100"
                 >
@@ -251,6 +333,7 @@ export default function RequesterPortal({ dark, qrTrack }) {
                 </button>
                 {t.status === "solved" && !t.rating && (
                   <button
+                    type="button"
                     onClick={() => setRateTicket(t)}
                     className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white"
                   >
@@ -260,7 +343,7 @@ export default function RequesterPortal({ dark, qrTrack }) {
                 {t.rating && (
                   <span className="text-xs opacity-60">
                     Rated {t.rating}★{" "}
-                    {t.treat_choice !== "skipped" ? `· Treated` : ""}
+                    {t.treat_choice !== "skipped" ? "· Treated" : ""}
                   </span>
                 )}
               </div>

@@ -1,5 +1,9 @@
 # Env
 .env
+
+# agent
+.gemini
+
 # Logs
 logs
 *.log
