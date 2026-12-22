@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Plus, QrCode, Gift, ArrowLeft } from "lucide-react";
+import { Plus, QrCode, Gift, ArrowLeft, Star } from "lucide-react";
 import { supabase } from "../lib/supabase";
 import {
   getDeviceId,
@@ -91,9 +91,20 @@ export default function RequesterPortal({ dark, qrTrack }) {
     };
   }, [deviceId, qrId, loadTickets, refreshTickets]);
 
+  const toggleForm = () => {
+    setError("");
+    setShowForm((s) => !s);
+  };
+
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (form.website || submitting) return; // honeypot + double-submit guard
+
+    const cleanName = form.name.trim();
+    const cleanTitle = form.title.trim();
+    if (!cleanName || !cleanTitle) {
+      return setError("Please enter your name and a short issue title.");
+    }
 
     const activeCount = tickets.filter(
       (t) => t.status === "open" || t.status === "in_progress",
@@ -109,9 +120,9 @@ export default function RequesterPortal({ dark, qrTrack }) {
       id: generateTicketId(),
       device_id: deviceId,
       secret_token: generateSecretToken(),
-      requester_name: form.name.trim(),
+      requester_name: cleanName,
       category: form.category,
-      title: form.title.trim(),
+      title: cleanTitle,
       description: form.description.trim(),
       status: "open",
     };
@@ -153,13 +164,19 @@ export default function RequesterPortal({ dark, qrTrack }) {
     const nextStatus =
       payload.treat_choice === "skipped" ? "solved" : "treated";
 
-    const { error: updateErr } = await supabase
+    const { data: updated, error: updateErr } = await supabase
       .from("tickets")
       .update({ ...payload, status: nextStatus })
-      .eq("id", ticket.id);
+      .eq("id", ticket.id)
+      .eq("status", "solved")
+      .is("rating", null)
+      .select("id");
 
     if (updateErr) {
       throw new Error(updateErr.message);
+    }
+    if (!updated?.length) {
+      throw new Error("This ticket was already rated or changed status.");
     }
 
     const { error: logErr } = await supabase.from("ticket_logs").insert({
@@ -178,22 +195,24 @@ export default function RequesterPortal({ dark, qrTrack }) {
     ? "bg-[#15181E] border-white/10"
     : "bg-white border-slate-200";
   const input = dark
-    ? "bg-black/30 border-white/10 text-white"
-    : "bg-slate-50 border-slate-200 text-slate-900";
+    ? "bg-black/30 border-white/10 text-white focus:border-indigo-500"
+    : "bg-slate-50 border-slate-200 text-slate-900 focus:border-indigo-500";
+  const accentText = dark ? "text-indigo-400" : "text-indigo-600";
+  const errText = dark ? "text-rose-400" : "text-rose-600";
 
   return (
-    <div className="mx-auto max-w-2xl px-4 py-8">
-      <div className="flex items-center justify-between mb-6">
-        <div>
+    <div className="mx-auto max-w-2xl px-4 py-6 sm:py-8">
+      <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center justify-between gap-3 mb-6">
+        <div className="min-w-0">
           {qrTrack && (
             <a
               href="/"
-              className="inline-flex items-center gap-1 text-xs text-indigo-500 mb-1 hover:underline"
+              className={`inline-flex items-center gap-1 text-xs mb-1 hover:underline ${accentText}`}
             >
               <ArrowLeft className="h-3.5 w-3.5" /> My Tickets
             </a>
           )}
-          <h1 className="text-xl font-semibold">
+          <h1 className="text-xl font-semibold break-words">
             {qrTrack ? `Tracking ${qrTrack.id}` : "Need IT Help?"}
           </h1>
           <p className="text-xs opacity-60">
@@ -203,8 +222,8 @@ export default function RequesterPortal({ dark, qrTrack }) {
         {!qrTrack && (
           <button
             type="button"
-            onClick={() => setShowForm((s) => !s)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 px-3.5 py-2 text-sm font-medium text-white transition"
+            onClick={toggleForm}
+            className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] px-3.5 py-2 text-sm font-medium text-white transition"
           >
             <Plus className="h-4 w-4" /> New Ticket
           </button>
@@ -212,7 +231,9 @@ export default function RequesterPortal({ dark, qrTrack }) {
       </div>
 
       {fetchError && (
-        <div className="mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-400">
+        <div
+          className={`mb-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs break-words ${errText}`}
+        >
           {fetchError}
         </div>
       )}
@@ -220,9 +241,9 @@ export default function RequesterPortal({ dark, qrTrack }) {
       {showForm && (
         <form
           onSubmit={handleSubmit}
-          className={`rounded-2xl border p-5 mb-6 space-y-3 ${card}`}
+          className={`rounded-2xl border p-4 sm:p-5 mb-6 space-y-3 ${card}`}
         >
-          {error && <p className="text-xs text-rose-400">{error}</p>}
+          {error && <p className={`text-xs break-words ${errText}`}>{error}</p>}
           <input
             tabIndex={-1}
             autoComplete="off"
@@ -237,12 +258,13 @@ export default function RequesterPortal({ dark, qrTrack }) {
               placeholder="Your Name"
               value={form.name}
               onChange={(e) => setForm({ ...form, name: e.target.value })}
-              className={`rounded-xl border px-3 py-2 text-sm outline-none ${input}`}
+              className={`rounded-xl border px-3 py-2.5 text-sm outline-none ${input}`}
             />
             <select
               value={form.category}
               onChange={(e) => setForm({ ...form, category: e.target.value })}
-              className={`rounded-xl border px-3 py-2 text-sm outline-none ${input}`}
+              style={{ colorScheme: dark ? "dark" : "light" }}
+              className={`rounded-xl border px-3 py-2.5 text-sm outline-none ${input}`}
             >
               {CATEGORIES.map((c) => (
                 <option key={c} value={c}>
@@ -256,27 +278,30 @@ export default function RequesterPortal({ dark, qrTrack }) {
             placeholder="Short issue title (e.g., Wi-Fi keeps dropping)"
             value={form.title}
             onChange={(e) => setForm({ ...form, title: e.target.value })}
-            className={`w-full rounded-xl border px-3 py-2 text-sm outline-none ${input}`}
+            className={`w-full rounded-xl border px-3 py-2.5 text-sm outline-none ${input}`}
           />
           <textarea
             rows={2}
             placeholder="Any quick details..."
             value={form.description}
             onChange={(e) => setForm({ ...form, description: e.target.value })}
-            className={`w-full rounded-xl border px-3 py-2 text-sm outline-none ${input}`}
+            className={`w-full rounded-xl border px-3 py-2.5 text-sm outline-none ${input}`}
           />
           <div className="flex justify-end gap-2">
             <button
               type="button"
-              onClick={() => setShowForm(false)}
-              className="px-3 py-2 text-xs opacity-70"
+              onClick={() => {
+                setError("");
+                setShowForm(false);
+              }}
+              className="px-3 py-2 text-xs opacity-70 hover:opacity-100"
             >
               Cancel
             </button>
             <button
               type="submit"
               disabled={submitting}
-              className="rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 px-4 py-2 text-sm font-medium text-white"
+              className="rounded-xl bg-indigo-600 hover:bg-indigo-500 active:scale-[0.98] disabled:opacity-50 px-4 py-2 text-sm font-medium text-white transition"
             >
               {submitting ? "Submitting..." : "Submit Ticket"}
             </button>
@@ -304,46 +329,53 @@ export default function RequesterPortal({ dark, qrTrack }) {
               className={`rounded-2xl border p-4 transition ${card}`}
             >
               <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 mb-1">
-                    <span className="font-mono text-xs text-indigo-500">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mb-1">
+                    <span className={`font-mono text-xs ${accentText}`}>
                       {t.id}
                     </span>
-                    <span className="text-xs opacity-50">
+                    <span className="text-xs opacity-50 break-words">
                       · {t.category} · {timeAgo(t.created_at)}
                     </span>
                   </div>
-                  <h3 className="font-medium text-sm">{t.title}</h3>
+                  <h3 className="font-medium text-sm break-words">{t.title}</h3>
                   {t.description && (
-                    <p className="text-xs opacity-65 mt-1">{t.description}</p>
+                    <p className="text-xs opacity-65 mt-1 break-words">
+                      {t.description}
+                    </p>
                   )}
                 </div>
                 <StatusPill status={t.status} dark={dark} />
               </div>
 
               <div
-                className={`flex items-center justify-between mt-4 pt-3 border-t ${dark ? "border-white/5" : "border-slate-100"}`}
+                className={`flex flex-wrap items-center justify-between gap-2 mt-4 pt-3 border-t ${
+                  dark ? "border-white/5" : "border-slate-100"
+                }`}
               >
                 <button
                   type="button"
                   onClick={() => setQrTicket(t)}
-                  className="inline-flex items-center gap-1.5 text-xs opacity-70 hover:opacity-100"
+                  className="inline-flex shrink-0 items-center gap-1.5 text-xs opacity-70 hover:opacity-100"
                 >
                   <QrCode className="h-3.5 w-3.5" /> QR Pass
                 </button>
-                {t.status === "solved" && !t.rating && (
+                {t.status === "solved" && t.rating == null && (
                   <button
                     type="button"
                     onClick={() => setRateTicket(t)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white"
+                    className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 active:scale-[0.98] px-3 py-1.5 text-xs font-medium text-white transition"
                   >
                     <Gift className="h-3.5 w-3.5" /> Rate & Send Treat
                   </button>
                 )}
-                {t.rating && (
-                  <span className="text-xs opacity-60">
-                    Rated {t.rating}★{" "}
-                    {t.treat_choice !== "skipped" ? "· Treated" : ""}
+                {t.rating != null && (
+                  <span className="inline-flex shrink-0 items-center gap-1 text-xs opacity-60">
+                    Rated {t.rating}
+                    <Star className="h-3 w-3 fill-amber-400 text-amber-400" />
+                    {t.treat_choice && t.treat_choice !== "skipped"
+                      ? "· Treated"
+                      : ""}
                   </span>
                 )}
               </div>
